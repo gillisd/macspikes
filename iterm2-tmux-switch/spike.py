@@ -3,9 +3,9 @@
 
 Usage: spike.py RESULTS_DIR
 
-Session "small" has one idle pane. Session "big" has WINDOWS x PANES panes with long scrollback.
-Each scenario launches iTerm2, attaches to "small", and switches back and forth with
-`tmux switch-client`, which sends iTerm2 the same %session-changed a switch from its dashboard does.
+Each scenario launches iTerm2, attaches to one of two tmux sessions of the same shape, and
+switches between them with `tmux switch-client`. iTerm2 then gets the same %session-changed it
+gets when you switch from its tmux dashboard.
 """
 import json
 import os
@@ -17,30 +17,34 @@ import statistics
 import subprocess
 import sys
 import time
-from collections import namedtuple
+from collections import Counter, namedtuple
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+PROXY = HERE / "control_proxy.py"
 APP = Path("/Applications/iTerm.app")
 DOMAIN = "com.googlecode.iterm2"
 TMUX = shutil.which("tmux")
 SOCKET = "switchspike"
 COLUMNS, ROWS = 100, 30
-WINDOWS, PANES = 5, 2
-HISTORY = 50_000
-
-NATIVE_WINDOWS, TABS_IN_ATTACHING_WINDOW = 0, 2  # values of OpenTmuxWindowsIn
+HISTORY = 50_000  # lines in every pane
+SHAPES = {"1x1": (1, 1), "5x2": (5, 2), "10x1": (10, 1)}  # tmux windows x panes in each
 UNLIMITED = None
 
-Scenario = namedtuple("Scenario", "name open_in scrollback repeats sample_seconds")
+TABS = {"OpenTmuxWindowsIn": 2}  # Open tmux windows as tabs in the attaching window
+OWN_STATUS_BAR = {"UseTmuxStatusBar": False}  # Status bar shows native components
+
+Scenario = namedtuple("Scenario", "name shape scrollback settings round_trips sample_seconds")
 SCENARIOS = [
-    Scenario("windows-100", NATIVE_WINDOWS, 100, 3, 6),
-    Scenario("windows-1000", NATIVE_WINDOWS, 1_000, 3, 8),
-    Scenario("windows-10000", NATIVE_WINDOWS, 10_000, 3, 15),
-    Scenario("windows-unlimited", NATIVE_WINDOWS, UNLIMITED, 1, 45),
-    Scenario("tabs-100", TABS_IN_ATTACHING_WINDOW, 100, 3, 6),
-    Scenario("tabs-1000", TABS_IN_ATTACHING_WINDOW, 1_000, 3, 8),
-    Scenario("tabs-10000", TABS_IN_ATTACHING_WINDOW, 10_000, 3, 15),
+    Scenario("defaults-1x1", "1x1", 1_000, {}, 2, 5),
+    Scenario("defaults-5x2", "5x2", 1_000, {}, 2, 8),
+    Scenario("defaults-10x1", "10x1", 1_000, {}, 2, 10),
+    Scenario("scrollback-100", "5x2", 100, {}, 2, 8),
+    Scenario("scrollback-10000", "5x2", 10_000, {}, 2, 15),
+    Scenario("scrollback-unlimited", "5x2", UNLIMITED, {}, 1, 40),
+    Scenario("tabs", "5x2", 1_000, TABS, 2, 8),
+    Scenario("own-status-bar", "5x2", 1_000, OWN_STATUS_BAR, 2, 8),
+    Scenario("tabs-own-status-bar-100", "5x2", 100, {**TABS, **OWN_STATUS_BAR}, 2, 8),
 ]
 
 
@@ -51,6 +55,16 @@ def run(*args, check=True):
 
 def tmux(*args, check=True):
     return run(TMUX, "-L", SOCKET, *args, check=check)
+
+
+def wait_until(what, test, timeout=60, interval=0.05):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        value = test()
+        if value:
+            return value
+        time.sleep(interval)
+    raise TimeoutError("gave up waiting until %s" % what)
 
 
 # tmux sessions
@@ -70,57 +84,59 @@ def write_log_text(path):
                 rnd.random() * 1000))
 
 
+def pair(shape):
+    return shape + "-a", shape + "-b"
+
+
 def build_sessions(results):
-    tmux("kill-server", check=False)
-    text = results / "log.txt"
+    """Make two sessions of every shape. Returns {session name: tmux's number for it}."""
+    text, config = results / "log.txt", results / "tmux.conf"
     write_log_text(text)
-    config = results / "tmux.conf"
     config.write_text("set -g history-limit %d\nset -g status-interval 0\n" % HISTORY)
     size = ("-x", COLUMNS, "-y", ROWS)
     fill = "cat '%s'; exec sleep 100000" % text
-    tmux("-f", config, "new-session", "-d", "-s", "small", *size, "exec sleep 100000")
-    tmux("new-session", "-d", "-s", "big", *size, fill)
-    for _ in range(WINDOWS - 1):
-        tmux("new-window", "-d", "-t", "big:", fill)
-    for window in tmux("list-windows", "-t", "big", "-F", "#{window_id}").split():
-        for _ in range(PANES - 1):
-            tmux("split-window", "-d", "-h", "-t", window, fill)
-    wait_until("the big session's scrollback fills", lambda: min(
-        int(n) for n in tmux("list-panes", "-s", "-t", "big", "-F", "#{history_size}").split()
-    ) > HISTORY * 0.85, timeout=180)
+    ids = {}
+    for shape, (windows, panes) in SHAPES.items():
+        for name in pair(shape):
+            tmux("-f", config, "new-session", "-d", "-s", name, *size, fill)
+            for _ in range(windows - 1):
+                tmux("new-window", "-d", "-t", name + ":", fill)
+            for window in tmux("list-windows", "-t", name, "-F", "#{window_id}").split():
+                for _ in range(panes - 1):
+                    tmux("split-window", "-d", "-h", "-t", window, fill)
+            ids[name] = int(tmux("display", "-p", "-t", name, "#{session_id}").lstrip("$"))
+    wait_until("every pane's scrollback fills", lambda: HISTORY * 0.85 < min(
+        int(n) for n in tmux("list-panes", "-a", "-F", "#{history_size}").split()), timeout=300)
     text.unlink()
-    return {name: int(tmux("display", "-p", "-t", name, "#{session_id}").lstrip("$"))
-            for name in ("small", "big")}
+    return ids
 
 
-def wait_until(what, test, timeout=60, interval=0.05):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        value = test()
-        if value:
-            return value
-        time.sleep(interval)
-    raise TimeoutError("gave up waiting until %s" % what)
+def forget_iterm2_options(names):
+    """iTerm2 keeps window positions and grouping in session options. Start each scenario fresh."""
+    for name in names:
+        for line in tmux("show-options", "-t", name).splitlines():
+            if line.startswith("@"):
+                tmux("set-option", "-u", "-t", name, line.split()[0])
 
 
 # iTerm2
 
 
-def write_preferences(command, open_in=NATIVE_WINDOWS, scrollback=1_000):
+def write_preferences(command=None, scrollback=1_000, settings=()):
+    """`command` is what the first window runs. None means a login shell."""
     with open(APP / "Contents/Resources/DefaultBookmark.plist", "rb") as f:
         base = plistlib.load(f)
     base.update({"Columns": COLUMNS, "Rows": ROWS})
-    gateway = dict(base, **{"Name": "gateway", "Guid": "SPIKE-GATEWAY", "Custom Command": "Yes",
-                            "Command": command})
+    first = dict(base, **{"Name": "first", "Guid": "SPIKE-FIRST", "Command": command or "",
+                          "Custom Command": "Yes" if command else "No"})
     tmux_profile = dict(base, **{"Name": "tmux", "Guid": "SPIKE-TMUX",
                                  "Scrollback Lines": scrollback or 1_000,
                                  "Unlimited Scrollback": scrollback is UNLIMITED})
     preferences = {
-        "New Bookmarks": [gateway, tmux_profile],
-        "Default Bookmark Guid": "SPIKE-GATEWAY",
-        "OpenTmuxWindowsIn": open_in,
+        "New Bookmarks": [first, tmux_profile],
+        "Default Bookmark Guid": "SPIKE-FIRST",
         "TmuxWindowsShouldCloseAfterDetach": True,
-        # Nothing below changes what is measured. It keeps dialogs and old windows away.
+        # The rest keeps dialogs and old windows out of the way.
         "RunJobsInServers": False,
         "PromptOnQuit": False,
         "SUEnableAutomaticChecks": False,
@@ -128,8 +144,11 @@ def write_preferences(command, open_in=NATIVE_WINDOWS, scrollback=1_000):
         "NoSyncOnboardingWindowHasBeenShown34": True,
         "NoSyncTipsDisabled": True,
         "NoSyncNextAnnoyanceTime": 4e9,
+        "NoSyncConfirmRunOpenFile": True,
+        "NoSyncConfirmRunOpenFile_selection": 0,
         "NSQuitAlwaysKeepsWindows": False,
         "ApplePersistenceIgnoreState": True,
+        **dict(settings),
     }
     path = HERE / "preferences.plist"
     with open(path, "wb") as f:
@@ -153,10 +172,16 @@ class ITerm2:
     def __exit__(self, *_):
         self.process.kill()
         self.process.wait()
-        run("pkill", "-9", "-f", "control_proxy.py", check=False)
+        run("pkill", "-9", "-f", PROXY.name, check=False)
         for client in tmux("list-clients", "-F", "#{client_name}", check=False).split():
             tmux("detach-client", "-t", client, check=False)
         time.sleep(1)
+
+    def cpu_seconds(self):
+        seconds = 0.0
+        for part in run("ps", "-o", "time=", "-p", self.process.pid).split(":"):
+            seconds = seconds * 60 + float(part)
+        return seconds
 
 
 class WireLog:
@@ -176,12 +201,17 @@ class WireLog:
                     self.entries.append(json.loads(line))
         return self.entries
 
-    def wait_for_windows_open(self, session_id, since, timeout):
-        # TmuxController saves @affinities once the last window it is opening has opened.
-        command = "set -t $%d @affinities" % session_id
-        return wait_until("iTerm2 opens every window", lambda: next(
-            (e for e in self.poll()[since:] if e["dir"] == "in" and command in e["text"]), None),
-            timeout)
+    def windows_open(self, session_id, since=0):
+        """The command TmuxController sends once the last window of the session has opened."""
+        save, loading = "set -t $%d @affinities" % session_id, False
+        for entry in self.poll()[since:]:
+            if entry["dir"] == "in":
+                # Tabs that close also save affinities, but before any pane is loaded.
+                _, capture, rest = entry["text"].rpartition("capture-pane")
+                loading = loading or bool(capture)
+                if loading and save in rest:
+                    return entry
+        return None
 
     def settle(self, quiet=1.5):
         count, since = len(self.poll()), time.time()
@@ -191,150 +221,206 @@ class WireLog:
                 count, since = len(self.entries), time.time()
 
 
-def control_switch(wire, target, session_id, timeout=180):
+def control_switch(iterm2, wire, name, session_id, timeout=180):
     wire.settle()
-    since = len(wire.entries)
-    client = tmux("list-clients", "-F", "#{client_name}")
-    tmux("switch-client", "-c", client, "-t", target)
-    opened = wire.wait_for_windows_open(session_id, since, timeout)
+    since, cpu = len(wire.entries), iterm2.cpu_seconds()
+    tmux("switch-client", "-c", tmux("list-clients", "-F", "#{client_name}"), "-t", name)
+    opened = wait_until("every window opens", lambda: wire.windows_open(session_id, since),
+                        timeout)["at"]
+    wire.settle()
     entries = wire.entries[since:]
-    changed = next(e for e in entries if e.get("session") == session_id)
-    commands = [e for e in entries if e["dir"] == "in" and changed["at"] <= e["at"] <= opened["at"]]
-    data = [e for e in entries if e["dir"] == "out" and changed["at"] <= e["at"] <= opened["at"]]
-    capture = next(e for e in commands if "capture-pane" in e["text"])
-    return {
-        "total": opened["at"] - changed["at"],
-        "close_old_tabs": commands[0]["at"] - changed["at"],
-        "list_windows": capture["at"] - commands[0]["at"],
-        "load_and_open": opened["at"] - capture["at"],
-        "bytes": sum(e["n"] for e in data),
-        "capture_commands": sum(e["text"].count("capture-pane") for e in commands),
-    }
+    start = next(e["at"] for e in entries if e.get("session") == session_id)
+    replies = [e for e in entries if e["dir"] == "out" and start <= e["at"] <= opened]
+    size, sent, handed_over = sum(e["n"] for e in replies), 0, start
+    for reply in replies:
+        sent += reply["n"]
+        handed_over = reply["done"]
+        if sent >= 0.99 * size:
+            break
+    about_a_pane = [e["at"] for e in entries if e["dir"] == "in" and re.search(r"%\d+", e["text"])]
+    return {"tmux_done": handed_over - start, "windows_open": opened - start,
+            "panes_ready": max(about_a_pane) - start, "cpu": iterm2.cpu_seconds() - cpu,
+            "kb": size / 1e3}
 
 
-def plain_switch(target):
-    client = tmux("list-clients", "-F", "#{client_name}")
+def plain_switch(iterm2, name):
     written = lambda: int(tmux("list-clients", "-F", "#{client_written}"))
     before = value = written()
+    cpu = iterm2.cpu_seconds()
     start = last = time.time()
-    tmux("switch-client", "-c", client, "-t", target)
-    while time.time() - last < 0.5:
+    tmux("switch-client", "-c", tmux("list-clients", "-F", "#{client_name}"), "-t", name)
+    while time.time() - last < 1.5:
         now = written()
         if now != value:
             value, last = now, time.time()
-    return {"total": last - start, "bytes": value - before}
+    return {"tmux_done": last - start, "cpu": iterm2.cpu_seconds() - cpu,
+            "kb": (value - before) / 1e3}
 
 
 # Main-thread profile
 
 
 FRAME = re.compile(r"^([\s+!:|]*)(\d+) (.+?)  \(in ([^)]+)\)")
+SCROLLBACK, TOUCH_BAR = "receive, parse and store scrollback", "update the Touch Bar"
+CATEGORIES = [  # The first one with a symbol on the stack gets the sample.
+    (SCROLLBACK, ("TmuxHistoryParser", "parseDumpHistoryResponse", "setHistory:")),
+    (TOUCH_BAR, ("TouchBar",)),
+    ("set up the tmux status bar", ("installTmuxStatusBarMonitor",)),
+    ("create windows, tabs and panes", ("requestDidComplete", "reallySetTmuxMode:")),
+    ("close the old windows", ("closeAllPanes",)),
+    (SCROLLBACK, ("terminalHandleTmuxInput:",)),
+]
 
 
-def main_thread_tree(path):
-    """Yield (column, samples, symbol, image) for each frame of the main thread's call tree."""
+def main_thread_frames(path):
+    """Yield (column, samples, symbol, image) for the main thread's call tree."""
     inside = False
-    for line in open(path, errors="replace"):
-        if re.match(r"^\s+\d+ Thread_", line):
-            inside = "com.apple.main-thread" in line
-            if inside:
-                yield 0, int(line.split()[0]), "main thread", ""
-        elif line.startswith("Total number in stack"):
-            return
-        elif inside:
-            frame = FRAME.match(line)
-            if frame:
-                yield frame.start(2), int(frame.group(2)), frame.group(3), frame.group(4)
+    with open(path, errors="replace") as f:
+        for line in f:
+            if re.match(r"^\s+\d+ Thread_", line):
+                inside = "Main Thread" in line or "com.apple.main-thread" in line
+            elif line.startswith("Total number in stack"):
+                return
+            elif inside:
+                frame = FRAME.match(line)
+                if frame:
+                    yield frame.start(2), int(frame[2]), frame[3], frame[4]
 
 
-def summarize_sample(path, threshold=0.02):
-    """The main thread's tree with only iTerm2's own frames that hold enough samples."""
-    total, stack, lines = 0, [], []
-    for column, samples, symbol, image in main_thread_tree(path):
+def main_thread_stacks(path):
+    """Yield (samples, frames) for each distinct stack, outermost frame first."""
+    stack = []
+    for column, samples, symbol, image in main_thread_frames(path):
         while stack and stack[-1][0] >= column:
-            stack.pop()
-        depth = sum(shown for _, shown in stack)
-        shown = column == 0 or (image == "iTerm2" and samples >= threshold * total)
-        if column == 0:
-            total = samples
-        if shown:
-            lines.append("%6d %5.1f%% %s%s" % (samples, 100 * samples / total, "  " * depth, symbol))
-        stack.append((column, shown))
-    return "\n".join(lines)
+            yield tuple(stack.pop()[1:])
+        if stack:
+            stack[-1][1] -= samples
+        stack.append([column, samples, (stack[-1][2] if stack else ()) + ((symbol, image),)])
+    while stack:
+        yield tuple(stack.pop()[1:])
 
 
-def sampled_switch(iterm2, wire, session_id, scenario, results):
+def categorize(frames):
+    for name, markers in CATEGORIES:
+        if any(marker in symbol for marker in markers for symbol, _ in frames):
+            return name
+    in_iterm2 = any(image == "iTerm2" and symbol != "main" for symbol, image in frames)
+    if not in_iterm2 and any("mach_msg" in symbol for symbol, _ in frames):
+        return None  # waiting for something to do
+    return "draw, and everything else"
+
+
+def profile_switch(iterm2, wire, name, session_id, scenario, results):
+    wire.settle()
     path = results / ("sample-%s.txt" % scenario.name)
     sampler = subprocess.Popen(["sudo", "sample", str(iterm2.process.pid),
                                 str(scenario.sample_seconds), "1", "-file", str(path)],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(0.5)
-    control_switch(wire, "big", session_id)
+    control_switch(iterm2, wire, name, session_id)
     sampler.wait()
     run("sudo", "chmod", "a+r", path)
-    summary = summarize_sample(path)
-    (results / ("main-thread-%s.txt" % scenario.name)).write_text(summary + "\n")
-    print("\n--- main thread, %s ---\n%s" % (scenario.name, summary), flush=True)
+    samples = Counter()
+    for count, frames in main_thread_stacks(path):
+        samples[categorize(frames)] += count
+    del samples[None]
+    busy = sum(samples.values())
+    return {name: count / busy for name, count in samples.most_common()}
 
 
 # Scenarios
 
 
+def proxy_command(name, log):
+    return "%s %s %s %s %s %s" % (sys.executable, PROXY, TMUX, SOCKET, name, log)
+
+
 def measure_control(scenario, ids, results):
+    here, there = pair(scenario.shape)
+    forget_iterm2_options((here, there))
     log = results / ("wire-%s.jsonl" % scenario.name)
-    write_preferences("%s %s %s %s small %s" % (sys.executable, HERE / "control_proxy.py", TMUX,
-                                                SOCKET, log),
-                      scenario.open_in, scenario.scrollback)
-    rows = {"to_big": [], "to_small": []}
+    write_preferences(proxy_command(here, log), scenario.scrollback, scenario.settings)
     with ITerm2(results) as iterm2:
         wire = WireLog(log)
         try:
-            wire.wait_for_windows_open(ids["small"], 0, 90)
-            for _ in range(scenario.repeats):
-                rows["to_big"].append(control_switch(wire, "big", ids["big"]))
-                rows["to_small"].append(control_switch(wire, "small", ids["small"]))
-            sampled_switch(iterm2, wire, ids["big"], scenario, results)
+            wait_until("iTerm2 attaches", lambda: wire.windows_open(ids[here]), 90)
+            switches = [control_switch(iterm2, wire, name, ids[name])
+                        for _ in range(scenario.round_trips) for name in (there, here)]
+            profile = profile_switch(iterm2, wire, there, ids[there], scenario, results)
         finally:
             run("screencapture", "-x", results / ("screen-%s.png" % scenario.name), check=False)
-    return rows
+    return {"switches": switches, "profile": profile}
 
 
-def measure_plain(ids, results):
-    write_preferences("%s -L %s attach -t small" % (TMUX, SOCKET))
-    rows = {"to_big": [], "to_small": []}
-    with ITerm2(results):
+def measure_plain(shape, results):
+    here, there = pair(shape)
+    write_preferences("%s -L %s attach -t %s" % (TMUX, SOCKET, here))
+    with ITerm2(results) as iterm2:
         wait_until("plain tmux attaches", lambda: tmux("list-clients", "-F", "#{client_name}"))
         time.sleep(3)
-        for _ in range(5):
-            rows["to_big"].append(plain_switch("big"))
-            rows["to_small"].append(plain_switch("small"))
-        run("screencapture", "-x", results / "screen-plain.png", check=False)
-    return rows
+        return {"switches": [plain_switch(iterm2, name) for _ in range(3)
+                             for name in (there, here)]}
 
 
-def median(rows, key):
-    return statistics.median(r[key] for r in rows)
+def measure_two_connections(shape, ids, results):
+    """Attach to both sessions at once, so that switching means bringing a window forward."""
+    names = pair(shape)
+    forget_iterm2_options(names)
+    write_preferences()
+    wires = []
+    with ITerm2(results) as iterm2:
+        time.sleep(3)
+        for name in names:
+            log, script = results / ("wire-two-%s.jsonl" % name), results / ("%s.command" % name)
+            script.write_text("#!/bin/sh\nexec %s\n" % proxy_command(name, log))
+            script.chmod(0o755)
+            wires.append(WireLog(log))
+            run("open", "-a", APP, script)
+            wait_until("iTerm2 attaches", lambda: wires[-1].windows_open(ids[name]), 90)
+            wires[-1].settle()
+        attached = tmux("list-clients", "-F", "#{client_session}").split()
+        process = 'tell application "System Events" to tell process "iTerm2" to '
+        titles = run("osascript", "-e", process + "get name of every window")
+        since, cpu = [len(w.poll()) for w in wires], iterm2.cpu_seconds()
+        run("osascript", "-e", process + 'perform action "AXRaise" of last window')
+        for wire in wires:
+            wire.settle()
+        traffic = [e for w, n in zip(wires, since) for e in w.entries[n:]]
+        run("screencapture", "-x", results / "screen-two-connections.png", check=False)
+        return {
+            "attached": attached, "windows": len(titles.split(", ")),
+            "after_raise": {
+                "cpu": iterm2.cpu_seconds() - cpu,
+                "kb": sum(e.get("n", 0) for e in traffic) / 1e3,
+                "panes_reloaded": sum("capture-pane" in e.get("text", "") for e in traffic)}}
 
 
 def report(measurements):
-    lines = ["| scenario | to big, s | close old | list windows | load and open | KB | to small, s |",
-             "|---|---|---|---|---|---|---|"]
-    for name, rows in measurements.items():
-        big, small = rows["to_big"], rows["to_small"]
-        phases = ["close_old_tabs", "list_windows", "load_and_open"]
-        cells = ["%.2f" % median(big, p) if p in big[0] else "" for p in phases]
-        lines.append("| %s | %.2f | %s | %.0f | %.2f |" % (
-            name, median(big, "total"), " | ".join(cells), median(big, "bytes") / 1e3,
-            median(small, "total")))
+    columns = [("tmux_done", "tmux done, s"), ("windows_open", "windows open, s"),
+               ("panes_ready", "panes ready, s"), ("cpu", "iTerm2 CPU, s"), ("kb", "KB sent")]
+    lines = ["| scenario | %s |" % " | ".join(title for _, title in columns),
+             "|---|" + "---|" * len(columns)]
+    for name, measured in measurements.items():
+        if "switches" in measured:
+            cells = []
+            for key, _ in columns:
+                values = [s[key] for s in measured["switches"] if key in s]
+                cells.append("%.2f" % statistics.median(values) if values else "")
+            lines.append("| %s | %s |" % (name, " | ".join(cells)))
+    lines += ["", "Main thread while switching, idle time left out:", ""]
+    for name, measured in measurements.items():
+        if "profile" in measured:
+            lines.append("- %s: %s" % (name, "; ".join(
+                "%.0f%% %s" % (100 * share, what) for what, share in measured["profile"].items())))
+    lines += ["", "Two connections: %s" % json.dumps(measurements.get("two-connections"))]
     return "\n".join(lines)
 
 
 def environment():
     version = run("defaults", "read", APP / "Contents/Info", "CFBundleShortVersionString")
-    return "iTerm2 %s, %s, macOS %s, %s, %s cores; big = %d windows x %d panes, %d-line history" % (
+    return "iTerm2 %s, %s, macOS %s, %s with %s cores. Every pane has %d lines of history." % (
         version, run(TMUX, "-V"), run("sw_vers", "-productVersion"),
-        run("sysctl", "-n", "machdep.cpu.brand_string"), run("sysctl", "-n", "hw.ncpu"),
-        WINDOWS, PANES, HISTORY)
+        run("sysctl", "-n", "machdep.cpu.brand_string"), run("sysctl", "-n", "hw.ncpu"), HISTORY)
 
 
 def main():
@@ -344,24 +430,25 @@ def main():
     results.mkdir(parents=True, exist_ok=True)
     print(environment(), flush=True)
     ids = build_sessions(results)
+    jobs = [("plain-5x2", lambda: measure_plain("5x2", results))]
+    jobs += [(s.name, lambda s=s: measure_control(s, ids, results)) for s in SCENARIOS]
+    jobs += [("two-connections", lambda: measure_two_connections("5x2", ids, results))]
     measurements, failures = {}, []
-    for name, measure in [("plain", lambda: measure_plain(ids, results))] + [
-            (s.name, lambda s=s: measure_control(s, ids, results)) for s in SCENARIOS]:
+    for name, measure in jobs:
         try:
             measurements[name] = measure()
-            print("\n%s: %s" % (name, json.dumps(measurements[name])), flush=True)
+            print("%s: %s" % (name, json.dumps(measurements[name])), flush=True)
         except (TimeoutError, StopIteration, subprocess.CalledProcessError) as error:
             failures.append(name)
-            print("\n%s FAILED: %r" % (name, error), flush=True)
+            print("%s FAILED: %r %s" % (name, error, getattr(error, "stderr", "")), flush=True)
     tmux("kill-server", check=False)
-    table = "%s\n\n%s\n" % (environment(), report(measurements))
-    (results / "report.md").write_text(table)
+    text = "%s\n\n%s\n" % (environment(), report(measurements))
+    (results / "report.md").write_text(text)
     (results / "measurements.json").write_text(json.dumps(measurements, indent=1))
-    print("\n" + table, flush=True)
-    summary = os.environ.get("GITHUB_STEP_SUMMARY")
-    if summary:
-        with open(summary, "a") as f:
-            f.write(table)
+    print("\n" + text, flush=True)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write(text)
     if failures:
         sys.exit("failed: %s" % ", ".join(failures))
 
