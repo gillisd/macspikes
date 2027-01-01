@@ -47,13 +47,16 @@ What the main thread does during a 5 × 2 switch with default settings, leaving 
 - **Scrollback matters once it is big.** Going from 1,000 lines to unlimited, with 50,000 lines in
   every pane, makes the switch 2.5 to 3.7 times longer and sends 18 MB instead of 0.45 MB.
 - **The Touch Bar work is wasted on a Mac without one.** `IsTouchBarAvailable()` checks for the
-  macOS API, not the hardware. With tabs in one window it drops to about 1%.
+  macOS API, not the hardware. With tabs in one window it drops to about 1%. Details are
+  in [docs/touch-bar.md](docs/touch-bar.md).
 
 ## What helps
 
 1. **One `tmux -CC` connection per session.** Both sessions' windows stay open, so there is nothing
    to rebuild. With two connections, bringing the other session's window forward reloaded no panes.
-2. **Tabs in the attaching window** instead of native windows: 30–59% less time.
+2. **Tabs in the attaching window** instead of native windows: 30–59% less time. But each switch
+   then forgets which tmux windows you moved to another iTerm2 window. Details are in
+   [docs/saved-window-layout.md](docs/saved-window-layout.md).
 3. **No unlimited scrollback** in the profile tmux windows use (by default, the one named "tmux").
 
 Showing the native status bar instead of tmux's made no consistent difference.
@@ -65,8 +68,11 @@ Showing the native status bar instead of tmux's made no consistent difference.
   profiles one extra switch per scenario with `sample`; that one is not in the timings.
 - `control_proxy.py` sits between iTerm2 and tmux and timestamps everything that crosses.
 - `.github/workflows/iterm2-tmux-switch.yml` runs both on the current release and the nightly.
+- `saved-layout/check.py` reproduces the forgotten layout.
+  `.github/workflows/iterm2-saved-layout.yml` runs it on the same two builds.
 
-`spike.py` only runs on a GitHub Actions runner, because it replaces iTerm2's preferences.
+`spike.py` and `check.py` only run on a GitHub Actions runner, because they replace iTerm2's
+preferences.
 
 ## Limits
 
