@@ -1,0 +1,38 @@
+name: iTerm2 tmux session switch
+
+on:
+  push:
+    branches: [spike/iterm2-tmux-switch]
+    paths:
+      - iterm2-tmux-switch/**
+      - .github/workflows/iterm2-tmux-switch.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        cask: [iterm2, iterm2@nightly]
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tmux and iTerm2
+        run: |
+          brew install tmux
+          brew install --cask ${{ matrix.cask }}
+          xattr -dr com.apple.quarantine /Applications/iTerm.app
+
+      - name: Measure session switches
+        run: python3 -u iterm2-tmux-switch/spike.py results
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.cask }}
+          path: results
