@@ -11,6 +11,7 @@ by switching to it from session A and by attaching to it, and reports where the 
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -38,9 +39,14 @@ def save_layout(session, layout):
     spike.tmux("set-option", "-t", session, "@affinities", "a_" + text.encode().hex())
 
 
-def open_second_window():
-    spike.run("osascript", "-e", 'tell application "System Events" to tell process "iTerm2" to '
-                                 'click menu item "New Window" of menu "Shell" of menu bar 1')
+def open_second_window(results):
+    click = ("osascript", "-e", 'tell application "System Events" to tell process "iTerm2" to '
+                                'click menu item "New Window" of menu "Shell" of menu bar 1')
+    try:  # iTerm2's menus are not reachable until it has finished launching.
+        spike.wait_until("iTerm2 opens a second window", lambda: spike.run(*click, check=False), 40, 1)
+    except TimeoutError:
+        spike.run("screencapture", "-x", results / "screen-no-second-window.png", check=False)
+        spike.run(*click)
     time.sleep(2)
 
 
@@ -79,8 +85,7 @@ def main():
                spike.tmux("list-windows", "-t", B, "-F", "#{window_id}").split()]
     spike.write_preferences(settings=spike.TABS)
     with spike.ITerm2(results):
-        time.sleep(3)
-        open_second_window()
+        open_second_window(results)
         wire = attach(A, ids, results)
         before = saved_layout(A)
         attaching = next(guid for guid, tabs in before.items() if tabs)
@@ -119,4 +124,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        sys.exit("%s\n%s" % (error, error.stderr))
