@@ -35,6 +35,8 @@ TABS = {"OpenTmuxWindowsIn": 2}  # Open tmux windows as tabs in the attaching wi
 OWN_STATUS_BAR = {"UseTmuxStatusBar": False}  # Status bar shows native components
 
 Scenario = namedtuple("Scenario", "name shape scrollback settings round_trips sample_seconds")
+# iTerm2 saves its window arrangement in the tmux session. The scenarios don't reset that, so the
+# ones that use tabs come last and show what changing the setting does to sessions already in use.
 SCENARIOS = [
     Scenario("defaults-1x1", "1x1", 1_000, {}, 2, 5),
     Scenario("defaults-5x2", "5x2", 1_000, {}, 2, 8),
@@ -42,9 +44,11 @@ SCENARIOS = [
     Scenario("scrollback-100", "5x2", 100, {}, 2, 8),
     Scenario("scrollback-10000", "5x2", 10_000, {}, 2, 15),
     Scenario("scrollback-unlimited", "5x2", UNLIMITED, {}, 1, 40),
-    Scenario("tabs", "5x2", 1_000, TABS, 2, 8),
     Scenario("own-status-bar", "5x2", 1_000, OWN_STATUS_BAR, 2, 8),
-    Scenario("tabs-own-status-bar-100", "5x2", 100, {**TABS, **OWN_STATUS_BAR}, 2, 8),
+]
+TAB_SCENARIOS = [
+    Scenario("tabs", "5x2", 1_000, TABS, 2, 8),
+    Scenario("tabs-unlimited", "5x2", UNLIMITED, TABS, 1, 40),
 ]
 
 
@@ -109,14 +113,6 @@ def build_sessions(results):
         int(n) for n in tmux("list-panes", "-a", "-F", "#{history_size}").split()), timeout=300)
     text.unlink()
     return ids
-
-
-def forget_iterm2_options(names):
-    """iTerm2 keeps window positions and grouping in session options. Start each scenario fresh."""
-    for name in names:
-        for line in tmux("show-options", "-t", name).splitlines():
-            if line.startswith("@"):
-                tmux("set-option", "-u", "-t", name, line.split()[0])
 
 
 # iTerm2
@@ -337,7 +333,6 @@ def proxy_command(name, log):
 
 def measure_control(scenario, ids, results):
     here, there = pair(scenario.shape)
-    forget_iterm2_options((here, there))
     log = results / ("wire-%s.jsonl" % scenario.name)
     write_preferences(proxy_command(here, log), scenario.scrollback, scenario.settings)
     with ITerm2(results) as iterm2:
@@ -364,35 +359,35 @@ def measure_plain(shape, results):
 
 def measure_two_connections(shape, ids, results):
     """Attach to both sessions at once, so that switching means bringing a window forward."""
-    names = pair(shape)
-    forget_iterm2_options(names)
+    names, wires = pair(shape), {}
     write_preferences()
-    wires = []
     with ITerm2(results) as iterm2:
         time.sleep(3)
         for name in names:
             log, script = results / ("wire-two-%s.jsonl" % name), results / ("%s.command" % name)
             script.write_text("#!/bin/sh\nexec %s\n" % proxy_command(name, log))
             script.chmod(0o755)
-            wires.append(WireLog(log))
+            wire = wires[name] = WireLog(log)
             run("open", "-a", APP, script)
-            wait_until("iTerm2 attaches", lambda: wires[-1].windows_open(ids[name]), 90)
-            wires[-1].settle()
-        attached = tmux("list-clients", "-F", "#{client_session}").split()
-        process = 'tell application "System Events" to tell process "iTerm2" to '
-        titles = run("osascript", "-e", process + "get name of every window")
-        since, cpu = [len(w.poll()) for w in wires], iterm2.cpu_seconds()
-        run("osascript", "-e", process + 'perform action "AXRaise" of last window')
-        for wire in wires:
+            wait_until("iTerm2 attaches", lambda: wire.windows_open(ids[name]), 90)
             wire.settle()
-        traffic = [e for w, n in zip(wires, since) for e in w.entries[n:]]
+        attached = tmux("list-clients", "-F", "#{client_session}").split()
+        # Front to back: the second session's windows, the first's, and the one that ran tmux.
+        windows = SHAPES[shape][0]
+        since = {name: len(wire.poll()) for name, wire in wires.items()}
+        start = time.time()
+        run("osascript", "-e", 'tell application "System Events" to tell process "iTerm2" to '
+                               'perform action "AXRaise" of window %d' % (2 * windows))
+        for wire in wires.values():
+            wire.settle()
         run("screencapture", "-x", results / "screen-two-connections.png", check=False)
-        return {
-            "attached": attached, "windows": len(titles.split(", ")),
-            "after_raise": {
-                "cpu": iterm2.cpu_seconds() - cpu,
-                "kb": sum(e.get("n", 0) for e in traffic) / 1e3,
-                "panes_reloaded": sum("capture-pane" in e.get("text", "") for e in traffic)}}
+        raised = {name: wire.entries[since[name]:] for name, wire in wires.items()}
+        told_tmux = [e["at"] for e in raised[names[0]] if "select-window" in e.get("text", "")]
+        return {"attached": attached,
+                "seconds_until_first_session_is_current": told_tmux[0] - start if told_tmux else None,
+                "panes_reloaded": sum("capture-pane" in e.get("text", "")
+                                      for entries in raised.values() for e in entries),
+                "kb": sum(e.get("n", 0) for entries in raised.values() for e in entries) / 1e3}
 
 
 def report(measurements):
@@ -433,6 +428,7 @@ def main():
     jobs = [("plain-5x2", lambda: measure_plain("5x2", results))]
     jobs += [(s.name, lambda s=s: measure_control(s, ids, results)) for s in SCENARIOS]
     jobs += [("two-connections", lambda: measure_two_connections("5x2", ids, results))]
+    jobs += [(s.name, lambda s=s: measure_control(s, ids, results)) for s in TAB_SCENARIOS]
     measurements, failures = {}, []
     for name, measure in jobs:
         try:

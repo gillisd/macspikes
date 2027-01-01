@@ -4,7 +4,7 @@ on:
   push:
     branches: [spike/iterm2-tmux-switch]
     paths:
-      - iterm2-tmux-switch/**
+      - iterm2-tmux-switch/*.py
       - .github/workflows/iterm2-tmux-switch.yml
   workflow_dispatch:
 
