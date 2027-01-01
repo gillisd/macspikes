@@ -1,0 +1,38 @@
+name: iTerm2 saved tmux layout
+
+on:
+  push:
+    branches: [spike/iterm2-tmux-switch]
+    paths:
+      - iterm2-tmux-switch/saved-layout/*.py
+      - .github/workflows/iterm2-saved-layout.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        cask: [iterm2, iterm2@nightly]
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tmux and iTerm2
+        run: |
+          brew install tmux
+          brew install --cask ${{ matrix.cask }}
+          xattr -dr com.apple.quarantine /Applications/iTerm.app
+
+      - name: Check where tmux windows open
+        run: python3 -u iterm2-tmux-switch/saved-layout/check.py results
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: saved-layout-${{ matrix.cask }}
+          path: results
